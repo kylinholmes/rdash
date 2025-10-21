@@ -16,6 +16,8 @@ struct Shared {
     last_loaded_at: Arc<RwLock<Option<SystemTime>>>,
     reload_now: Arc<RwLock<bool>>, // 手动触发一次强制重载
     encoding: Arc<RwLock<EncodingChoice>>, // 解码选项
+    current_path: Arc<RwLock<Option<PathBuf>>>, // 当前选中的文件路径，可为空
+    loading: Arc<RwLock<bool>>, // 是否在加载中
 }
 
 impl Default for Shared {
@@ -26,6 +28,8 @@ impl Default for Shared {
             last_loaded_at: Arc::new(RwLock::new(None)),
             reload_now: Arc::new(RwLock::new(false)),
             encoding: Arc::new(RwLock::new(EncodingChoice::Auto)),
+            current_path: Arc::new(RwLock::new(None)),
+            loading: Arc::new(RwLock::new(false)),
         }
     }
 }
@@ -81,14 +85,20 @@ impl App {
         let pal = &self.palettes[self.selected_palette];
         pal.color32(idx)
     }
-    fn new(shared: Shared, csv_path: PathBuf) -> Self {
+    fn new(shared: Shared, csv_path: Option<PathBuf>) -> Self {
         let s2 = shared.clone();
-            let csv_path_for_thread = csv_path.clone();
+        if let Some(p) = csv_path.clone() { *s2.current_path.write() = Some(p); }
         // spawn a lightweight thread that polls the CSV file every ~1s and reloads if modified.
         thread::spawn(move || {
             let mut last_mtime: Option<SystemTime> = None;
+            let mut last_seen_path: Option<PathBuf> = None;
             loop {
-                let meta = fs::metadata(&csv_path_for_thread).ok();
+                let opt_path = s2.current_path.read().clone();
+                if opt_path != last_seen_path {
+                    last_mtime = None; // 路径变化时强制重载
+                    last_seen_path = opt_path.clone();
+                }
+                let meta = opt_path.as_ref().and_then(|p| fs::metadata(p).ok());
                 let mtime = meta.and_then(|m| m.modified().ok());
                 let force = { *s2.reload_now.read() };
                 let should_reload = force || match (mtime, last_mtime) {
@@ -97,16 +107,22 @@ impl App {
                     _ => false,
                 };
                 if should_reload {
+                    // 标记为加载中
+                    *s2.loading.write() = true;
+                    if let Some(ref path) = opt_path {
                         let enc = *s2.encoding.read();
-                        if let Ok(df) = read_csv_to_df(&csv_path_for_thread, enc) {
+                        if let Ok(df) = read_csv_to_df(path, enc) {
                             let names = df.get_column_names();
                             let cols: Vec<String> = names.iter().map(|s| s.to_string()).collect();
-                        *s2.df.write() = Some(df);
-                        *s2.cols.write() = cols;
-                        *s2.last_loaded_at.write() = mtime;
-                        // 清除强制标志
-                        *s2.reload_now.write() = false;
+                            *s2.df.write() = Some(df);
+                            *s2.cols.write() = cols;
+                            *s2.last_loaded_at.write() = Some(std::time::SystemTime::now());
+                        }
                     }
+                    // 清除强制标志（即使没有路径也清除，避免忙等）
+                    *s2.reload_now.write() = false;
+                    // 结束加载状态
+                    *s2.loading.write() = false;
                     last_mtime = mtime;
                 }
                 thread::sleep(Duration::from_millis(1000));
@@ -125,10 +141,14 @@ impl App {
         let active_colors = if let Some(p) = palettes.get(selected_idx) {
             reorder_high_contrast(&p.colors)
         } else { vec![] };
+        let info_text = match &csv_path {
+            Some(p) => format!("{}", p.display()),
+            None => String::from("(no file loaded)"),
+        };
         Self {
             shared,
-            row_height: 24.0,
-            info_text: format!("{}", csv_path.display()),
+            row_height: 28.0,
+            info_text,
             fonts_inited: false,
             palettes,
             palette_names,
@@ -151,10 +171,24 @@ impl eframe::App for App {
                 .inner_margin(egui::Margin::symmetric(8.0, 8.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        if *self.shared.loading.read() {
+                            ui.add(egui::Spinner::new());
+                            ui.label("Loading…");
+                            ui.separator();
+                        }
                         ui.label(&self.info_text);
+                        ui.separator();
+                        if ui.button("Open…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
+                                *self.shared.current_path.write() = Some(path.clone());
+                                self.info_text = format!("{}", path.display());
+                                *self.shared.reload_now.write() = true;
+                            }
+                        }
                         if let Some(t) = loaded {
                             ui.separator();
-                            ui.label(format!("{}", format_time_hms(t)));
+                            let ago = format_since(t);
+                            ui.label(format!("{} ({})", format_time_hms(t), ago));
                         }
                         ui.separator();
                 // 配色方案选择
@@ -194,8 +228,10 @@ impl eframe::App for App {
                 if enc_sel != *self.shared.encoding.read() {
                     *self.shared.encoding.write() = enc_sel;
                     *self.shared.reload_now.write() = true;
+                    *self.shared.loading.write() = true;
                 }
                 if ui.button("Force reload").clicked() {
+                    *self.shared.loading.write() = true;
                     *self.shared.reload_now.write() = true;
                 }
                     });
@@ -205,6 +241,15 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::Frame::none()
                 .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+                .show(ui, |ui| {
+            // 外围边框包裹表格区域（显式描边，增强可见性）
+            let border_color = if ui.visuals().dark_mode { egui::Color32::from_gray(84) } else { egui::Color32::from_gray(140) };
+            egui::Frame::none()
+                .stroke(egui::Stroke::new(1.5, border_color))
+                .fill(egui::Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::same(0.0))
+                .outer_margin(egui::Margin::symmetric(4.0, 4.0))
+                .rounding(egui::Rounding::same(2.0))
                 .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("table_scroll")
@@ -216,27 +261,64 @@ impl eframe::App for App {
             }
             let guard = self.shared.df.read();
             if guard.is_none() {
-                ui.label("Loading CSV… (make sure the file exists and has a header row)");
+                ui.horizontal(|ui| {
+                    ui.label("No data.");
+                    if ui.button("Open CSV…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
+                            *self.shared.current_path.write() = Some(path.clone());
+                            self.info_text = format!("{}", path.display());
+                                *self.shared.loading.write() = true;
+                            *self.shared.reload_now.write() = true;
+                        }
+            if guard.is_none() {
+                let loading = *self.shared.loading.read();
+                if loading {
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Loading…");
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("No data.");
+                        if ui.button("Open CSV…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
+                                *self.shared.current_path.write() = Some(path.clone());
+                                self.info_text = format!("{}", path.display());
+                                *self.shared.loading.write() = true;
+                                *self.shared.reload_now.write() = true;
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+                    }
+                });
                 return;
             }
             let df = guard.as_ref().unwrap();
             let cols = self.shared.cols.read().clone();
             let row_count = df.height();
 
-            // Build columns
+            // Build columns（额外增加首列行号列）
             let mut table = TableBuilder::new(ui)
                 .striped(true)
                 .sense(egui::Sense::click())
                 // 表头居中：在 header 内使用居中布局；单元格仍然水平左对齐
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Min))
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .min_scrolled_height(0.0);
 
+            // 首列：行号（自动宽度，且不可调整）
+            table = table.column(Column::auto().resizable(false));
+            // 后续数据列：可调整
             for _ in 0..cols.len() {
                 table = table.column(Column::auto().resizable(true));
             }
 
             table
                 .header(self.row_height, |mut header| {
+                    // 行号列表头：空
+                    header.col(|_ui| {});
                     for (i, name) in cols.iter().enumerate() {
                         let fg = self.column_color(i);
                         header.col(|ui| {
@@ -249,6 +331,12 @@ impl eframe::App for App {
                 .body(|body| {
                     body.rows(self.row_height, row_count, |mut row| {
                         let row_index = row.index();
+                        // 行号列（1-based）
+                        row.col(|ui| {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(format!("{}", row_index + 1)).color(egui::Color32::LIGHT_GRAY));
+                        });
+                        // 数据列
                         for (i, name) in cols.iter().enumerate() {
                             let series = df.column(name).unwrap();
                             let any = series.get(row_index);
@@ -265,10 +353,13 @@ impl eframe::App for App {
                 });
             });
             });
+            });
         });
 
         // Tick ~4fps to stay reactive without burning CPU
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    // 提高刷新频率以让转圈动画更顺滑
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
@@ -505,20 +596,27 @@ fn read_csv_to_df(path: &PathBuf, choice: EncodingChoice) -> anyhow::Result<Data
 }
 
 fn main() -> eframe::Result<()> {
-    // CSV path: first arg or default to ./sample.csv
-    let csv_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("sample.csv"));
+    // CSV path: first arg, otherwise None (启动为空态)
+    let csv_path_opt = std::env::args().nth(1).map(PathBuf::from);
 
     let shared = Shared::default();
-    let app = App::new(shared, csv_path);
+    let app = App::new(shared, csv_path_opt);
 
     let mut native = NativeOptions::default();
     native.viewport = egui::ViewportBuilder::default()
-        .with_inner_size(egui::vec2(1280.0, 820.0))
-        .with_min_inner_size(egui::vec2(960.0, 600.0));
+        // 初始窗口尽量轻量：略高于顶部工具栏（含一点余量），宽度保持适中
+        .with_inner_size(egui::vec2(960.0, 600.0))
+        .with_min_inner_size(egui::vec2(800.0, 500.0));
     eframe::run_native("rdash — CSV Live Board", native, Box::new(|_cc| Ok(Box::new(app)))) // 修正：wrap in Ok()
 }
 
 fn format_time_hms(t: std::time::SystemTime) -> String {
     let dt: chrono::DateTime<chrono::Local> = t.into();
     dt.format("%H:%M:%S").to_string()
+}
+
+fn format_since(t: std::time::SystemTime) -> String {
+    let now = std::time::SystemTime::now();
+    let secs = now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    if secs == 0 { "now".to_string() } else { format!("{}s ago", secs) }
 }
