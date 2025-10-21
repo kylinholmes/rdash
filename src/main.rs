@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 use eframe::{egui, NativeOptions};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
@@ -129,7 +131,27 @@ impl App {
             }
         });
 
-        let (palettes, palette_names) = load_palettes();
+        let (mut palettes, mut palette_names) = load_palettes();
+        // 若未发现外部调色板，则内置一个 Tokyo Night 作为默认
+        if palettes.is_empty() {
+            let tokyo_hex = [
+                "#7AA2F7", // blue
+                "#F7768E", // red
+                "#9ECE6A", // green
+                "#E0AF68", // yellow/orange
+                "#BB9AF7", // purple
+                "#7DCFFF", // cyan
+                "#FF9E64", // peach
+                "#2AC3DE", // aqua
+                "#73DACA", // teal
+                "#C0CAF5", // light fg
+            ];
+            let colors: Vec<egui::Color32> = tokyo_hex.iter().filter_map(|h| parse_hex_color(h)).collect();
+            if !colors.is_empty() {
+                palettes.push(Palette { colors });
+                palette_names.push("Tokyo Night".to_string());
+            }
+        }
         // 默认选中 Tokyo Night（如果存在），否则第一个
         let mut selected_idx = 0usize;
         for (i, name) in palette_names.iter().enumerate() {
@@ -195,7 +217,7 @@ impl eframe::App for App {
                 if !self.palette_names.is_empty() {
                     let mut idx = self.selected_palette;
                     egui::ComboBox::from_label("Palette")
-                        .selected_text(self.palette_names[idx].clone())
+                        .selected_text(self.palette_names[idx].as_str())
                         .show_ui(ui, |ui| {
                             for (i, name) in self.palette_names.iter().enumerate() {
                                 ui.selectable_value(&mut idx, i, name);
@@ -261,16 +283,6 @@ impl eframe::App for App {
             }
             let guard = self.shared.df.read();
             if guard.is_none() {
-                ui.horizontal(|ui| {
-                    ui.label("No data.");
-                    if ui.button("Open CSV…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).pick_file() {
-                            *self.shared.current_path.write() = Some(path.clone());
-                            self.info_text = format!("{}", path.display());
-                                *self.shared.loading.write() = true;
-                            *self.shared.reload_now.write() = true;
-                        }
-            if guard.is_none() {
                 let loading = *self.shared.loading.read();
                 if loading {
                     ui.vertical_centered(|ui| {
@@ -292,19 +304,20 @@ impl eframe::App for App {
                 }
                 return;
             }
-                    }
-                });
-                return;
-            }
             let df = guard.as_ref().unwrap();
             let cols = self.shared.cols.read().clone();
+            // 预取各列的 Series，避免每个单元格重复查找
+            let series_vec: Vec<Series> = cols
+                .iter()
+                .map(|name| df.column(name).unwrap().clone())
+                .collect();
             let row_count = df.height();
 
             // Build columns（额外增加首列行号列）
             let mut table = TableBuilder::new(ui)
                 .striped(true)
                 .sense(egui::Sense::click())
-                // 表头居中：在 header 内使用居中布局；单元格仍然水平左对齐
+                // 表头居中：在 header 内使用居中布局；单元格垂直居中、水平左到右
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .min_scrolled_height(0.0);
 
@@ -337,8 +350,7 @@ impl eframe::App for App {
                             ui.label(RichText::new(format!("{}", row_index + 1)).color(egui::Color32::LIGHT_GRAY));
                         });
                         // 数据列
-                        for (i, name) in cols.iter().enumerate() {
-                            let series = df.column(name).unwrap();
+                        for (i, series) in series_vec.iter().enumerate() {
                             let any = series.get(row_index);
                             let cell_text = match any {
                                 Ok(v) => format_cell_value(v),
@@ -356,10 +368,8 @@ impl eframe::App for App {
             });
         });
 
-        // Tick ~4fps to stay reactive without burning CPU
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
-    // 提高刷新频率以让转圈动画更顺滑
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // 提高刷新频率以让转圈动画更顺滑
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
@@ -396,7 +406,6 @@ struct PaletteFile {
 
 #[derive(Debug, Clone)]
 struct Palette {
-    name: String,
     colors: Vec<egui::Color32>,
 }
 
@@ -455,8 +464,8 @@ fn load_palettes() -> (Vec<Palette>, Vec<String>) {
                             .collect();
                         if !colors.is_empty() {
                             let name = pf.name.unwrap_or_else(|| path.file_stem().unwrap().to_string_lossy().to_string());
-                            names.push(name.clone());
-                            res.push(Palette { name, colors });
+                            names.push(name);
+                            res.push(Palette { colors });
                         }
                     }
                 }
@@ -467,9 +476,9 @@ fn load_palettes() -> (Vec<Palette>, Vec<String>) {
 }
 
 // 将颜色按色相排序后，两端交错取值，构造相邻高对比的序列
-fn reorder_high_contrast(colors: &Vec<egui::Color32>) -> Vec<egui::Color32> {
+fn reorder_high_contrast(colors: &[egui::Color32]) -> Vec<egui::Color32> {
     if colors.len() <= 2 {
-        return colors.clone();
+        return colors.to_vec();
     }
     let mut items: Vec<(f32, egui::Color32)> = colors
         .iter()
@@ -549,7 +558,7 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
     }
 }
 
-fn read_csv_to_df(path: &PathBuf, choice: EncodingChoice) -> anyhow::Result<DataFrame> {
+fn read_csv_to_df(path: &std::path::Path, choice: EncodingChoice) -> anyhow::Result<DataFrame> {
     // 读取全部字节，自动检测编码，必要时转 UTF-8 后再交给 Polars
     let mut f = std::fs::File::open(path)?;
     let mut buf = Vec::new();

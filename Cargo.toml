@@ -3,6 +3,14 @@ name = "rdash"
 version = "0.1.0"
 edition = "2021"
 
+[profile.release]
+opt-level = "z"            # 优化为尺寸（更小）
+lto = true                  # 启用 LTO
+codegen-units = 1           # 单线程 codegen 更有效的 LTO
+panic = "abort"            # 减少 panic 相关代码
+debug = false               # 去掉调试信息
+overflow-checks = false     # 移除溢出检查以减小体积
+
 [dependencies]
 anyhow = "1"
 eframe = "0.29"

@@ -1,0 +1,13 @@
+[build]
+# 当使用 MSVC 工具链时，给链接器传递优化选项；GNU 链接时使用 -s 去掉符号表
+rustflags = [
+    # strip symbols on GNU (ld) and reduce size on MSVC that pass-throughs
+    "-C", "link-arg=-s",
+]
+
+[target.x86_64-pc-windows-msvc]
+# 对 MSVC 链接器的建议：这会在 MSVC 环境下微调，但具体效果依赖于工具链
+rustflags = [
+    "-C", "link-arg=/OPT:REF",
+    "-C", "link-arg=/OPT:ICF",
+]
