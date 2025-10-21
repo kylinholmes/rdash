@@ -1,0 +1,12 @@
+[package]
+name = "rdash"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.29"
+egui_extras = "0.29"  # 去掉了 features = ["table"]
+parking_lot = "0.12"
+polars = { version = "0.43", features = ["lazy", "fmt", "ndarray", "dtype-datetime"] }
+chrono = { version = "0.4", features = ["serde"] }
