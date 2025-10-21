@@ -128,7 +128,7 @@ impl App {
         Self {
             shared,
             row_height: 24.0,
-            info_text: format!("Watching: {}", csv_path.display()),
+            info_text: format!("{}", csv_path.display()),
             fonts_inited: false,
             palettes,
             palette_names,
@@ -147,13 +147,16 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             let loaded = self.shared.last_loaded_at.read().clone();
-            ui.horizontal(|ui| {
-                ui.label(&self.info_text);
-                if let Some(t) = loaded {
-                    ui.separator();
-                    ui.label(format!("Last reload: {:?}", t));
-                }
-                ui.separator();
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&self.info_text);
+                        if let Some(t) = loaded {
+                            ui.separator();
+                            ui.label(format!("{}", format_time_hms(t)));
+                        }
+                        ui.separator();
                 // 配色方案选择
                 if !self.palette_names.is_empty() {
                     let mut idx = self.selected_palette;
@@ -195,10 +198,22 @@ impl eframe::App for App {
                 if ui.button("Force reload").clicked() {
                     *self.shared.reload_now.write() = true;
                 }
-            });
+                    });
+                });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+                .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("table_scroll")
+                .show(ui, |ui| {
+            // Shift + 鼠标滚轮 -> 横向滚动
+            let delta = ui.input(|i| if i.modifiers.shift { i.smooth_scroll_delta } else { egui::vec2(0.0, 0.0) });
+            if delta.y.abs() > 0.0 {
+                ui.scroll_with_delta(egui::vec2(delta.y, 0.0));
+            }
             let guard = self.shared.df.read();
             if guard.is_none() {
                 ui.label("Loading CSV… (make sure the file exists and has a header row)");
@@ -217,7 +232,7 @@ impl eframe::App for App {
                 .min_scrolled_height(0.0);
 
             for _ in 0..cols.len() {
-                table = table.column(Column::remainder().resizable(true));
+                table = table.column(Column::auto().resizable(true));
             }
 
             table
@@ -248,6 +263,8 @@ impl eframe::App for App {
                         }
                     });
                 });
+            });
+            });
         });
 
         // Tick ~4fps to stay reactive without burning CPU
@@ -494,6 +511,14 @@ fn main() -> eframe::Result<()> {
     let shared = Shared::default();
     let app = App::new(shared, csv_path);
 
-    let native = NativeOptions::default();
+    let mut native = NativeOptions::default();
+    native.viewport = egui::ViewportBuilder::default()
+        .with_inner_size(egui::vec2(1280.0, 820.0))
+        .with_min_inner_size(egui::vec2(960.0, 600.0));
     eframe::run_native("rdash — CSV Live Board", native, Box::new(|_cc| Ok(Box::new(app)))) // 修正：wrap in Ok()
+}
+
+fn format_time_hms(t: std::time::SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    dt.format("%H:%M:%S").to_string()
 }
